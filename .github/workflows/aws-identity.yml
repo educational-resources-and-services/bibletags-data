@@ -1,0 +1,35 @@
+name: Check AWS federation
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Environment to verify (read only)
+        type: choice
+        required: true
+        options: [staging, production]
+permissions: {}
+jobs:
+  identity:
+    if: github.repository == 'educational-resources-and-services/bibletags-data' && github.ref == 'refs/heads/master' && (inputs.target == 'staging' || inputs.target == 'production')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ${{ inputs.target }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5
+        with:
+          aws-region: us-east-1
+          allowed-account-ids: '572013440289'
+          role-to-assume: arn:aws:iam::572013440289:role/StudyGitHub-bibletags-data-${{ inputs.target }}
+          role-duration-seconds: 900
+          role-session-name: github-${{ github.run_id }}
+          retry-max-attempts: 2
+      - name: Verify exact identity
+        env:
+          STAGE: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          arn=$(aws sts get-caller-identity --query Arn --output text)
+          test "$arn" = "arn:aws:sts::572013440289:assumed-role/StudyGitHub-bibletags-data-$STAGE/github-$GITHUB_RUN_ID"
+          aws cloudformation list-stack-resources --stack-name "bibletags-data-$STAGE" --query 'StackResourceSummaries[].ResourceStatus' --output text
