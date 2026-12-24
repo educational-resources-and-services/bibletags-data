@@ -1,0 +1,27 @@
+# BibleTags staging recovery
+
+Run `bash ops/aws/package.sh` from a clean Linux checkout with Node 24, npm 11 and Python 3. It creates candidate/bibletags.zip and SHA256SUMS. The ZIP contains both handlers. Packaging does not invoke either handler or connect to AWS. Do not commit the candidate directory. No Serverless CLI or subscription is needed.
+
+In an authorized us-east-1 CloudShell session, run `python3 ops/aws/preflight.py ACCOUNT_NUMBER` with the expected account number. The check only reads staging metadata, the stack template in memory and the referenced deployment ZIP for comparison with the retained version hashes. Never paste templates, environment values, credentials or raw events into tickets. Run `python3 -m unittest discover -s ops/aws` for isolated checks.
+
+A completed rollback with skipped functions does not restore them or their permissions. Confirm both original names and proposed replacement names are absent. Review all output before preparing a change set. Keep the cron rule disabled. Do not reuse static AWS key overrides or enable staging email delivery. No stack execution is included here.
+
+## Review-only change set for the interrupted staging stack
+
+Download the original BibleTags-staging.zip artifact from the build on commit 3cae5212719b0c87aab2da54eb178f280fdff599. Keep the wrapper around bibletags.zip. Run `python3 ops/aws/plan.py ACCOUNT_NUMBER BibleTags-staging.zip` from an authorized CloudShell. The standalone planner repeats preflight and checks the inner ZIP against both locally tested builds. It writes a new digest-addressed object to the existing staging bucket, verifies it, and creates an UPDATE change set. No stack execution, invocation, production calls or permission grants are made during planning. The current template contains private settings. Never share template contents or change set property values. The script intentionally reports logical IDs only.
+
+The reviewed plan should contain twelve additions (function, version, alias, permission, log group and log-only role per handler), six removals of obsolete Lambda resources, and two in-place changes (existing integration and disabled rule). Both aliases use published versions. The old log groups and role remain untouched. Existing database and authentication values remain in the stack. Do not activate scheduled jobs or expect email, IAM provisioning or AWS file operations to work with these log-only roles. The operation is restricted to the first repair after skipped rollback. Abort on discrepancies. Discard an unexecuted plan from CloudFormation if abandoning the repair. Rollback to the broken state cannot bring the old functions back.
+
+## One-way BibleTags reference data copy
+
+Use Python 3.9+ and PyMySQL 1.1.2 on an authorized machine with direct TLS access to both RDS endpoints. Use the AWS us-east-1 RDS trust bundle. Supply the staging server UUID from an independently verified staging session. Keep all passwords local. Prefer a SELECT-only production user. Staging must have visibility of triggers and INSERT access for the selected empty tables. Do not open new database ports for this tool.
+
+Run `python3 ops/aws/reference_copy.py --ca us-east-1-bundle.pem --staging-uuid UUID` for read-only checks. Review source volume, empty destinations, definitions and available versions first. Use `--apply lxx` to transfer the four LXX tables together. Separately use `--apply breakdowns` only for populated source data with compatible staging versions. The script validates columns, requires InnoDB with foreign keys enabled, uses a read-only production snapshot, holds one staging transaction per selected group, compares ordered row hashes and counts, and refuses overwrites. Avoid peak load and leave staging jobs disabled. Large imports can use substantial temporary space and I/O. On a lost connection, check counts before retrying. No user tables, DDL, deletes, database dumps or production writes are part of this tool.
+
+If LXX references are missing, add `--include-lxx-definitions EXPECTED_MISSING` to the read-only check and then to the LXX apply command. Use the missing ID count from preflight, not the difference in table sizes. This checks shared LXX headwords and requires all referenced IDs in production. Grant the staging operator INSERT access on definitions for this operation. Only missing referenced rows are inserted and verified in the same transaction as the four LXX tables. Existing definitions are preserved, including staging-only entries. Shared metadata beyond the headword is left as-is.
+
+Copy and verification read successive primary-key pages under the same snapshot. A MySQL 3024 on a page retries from the last completed key with fewer rows. Server timeout settings are unchanged. After an interrupted LXX transfer, run the read-only check again and compare staging definition and LXX counts to the original baseline before retrying.
+
+## Staging deployment rehearsal
+
+The recovery workflow tests and packages the API on relevant changes. For the reference copy tests install PyMySQL 1.1.2 locally. The build job has no AWS identity. Only master can enter the staging environment and use the staging OIDC role in a separate job without checkout to verify stack resource inventory. This phase does not deploy code, change an alias, enable the cron schedule, or grant new permissions. Compare the digest in the build summary with the live reviewed release before enabling automatic deployment. Do not reapply the one-time recovery plan to the repaired stack.
