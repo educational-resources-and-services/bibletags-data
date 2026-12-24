@@ -13,6 +13,7 @@ import pymysql
 LXX = ('lxxVerses', 'lxxWords', 'lxxUnitWords', 'lxxUnitRanges')
 BREAK = 'translationBreakdowns'
 FIELDS = {
+    'definitions': 'id lex nakedLex lexUnique vocal simplifiedVocal hits lxx lemmas forms',
     'lxxVerses': 'loc usfm',
     'lxxUnitRanges': 'id originalLoc',
     'lxxUnitWords': 'id scopeMap',
@@ -70,7 +71,38 @@ def schema(db, table):
     return cols
 
 
-def preflight(src, dst, tables):
+def reconcile(src, dst, needed, expected, apply):
+    require(schema(src,'definitions')==schema(dst,'definitions'),'definitions schema mismatch')
+    require(not rows(dst, """SELECT 1 FROM information_schema.triggers
+        WHERE trigger_schema=DATABASE() AND event_object_table='definitions' LIMIT 1"""),
+        'staging definitions trigger')
+    source, target = [dict(rows(db,'SELECT id,lex FROM definitions')) for db in (src,dst)]
+    missing = sorted(needed-target.keys())
+    conflicts = [i for i in needed & source.keys() & target.keys() if source[i]!=target[i]]
+    print('Required LXX IDs',len(needed),'missing in production',len(needed-source.keys()))
+    print('Staging-only IDs retained',len(target.keys()-source.keys()))
+    print('Shared LXX headword conflicts',len(conflicts))
+    print('Definitions to insert',len(missing),flush=True)
+    require(needed <= source.keys(),'unresolved production references')
+    require(not conflicts,'review conflicting headwords')
+    require(len(missing)==expected,'unexpected missing definition count')
+    if not apply:
+        return
+    fields=FIELDS['definitions'].split()
+    names=','.join('`'+f+'`' for f in fields)
+    insert='INSERT INTO definitions ('+names+') VALUES ('+','.join(['%s']*len(fields))+')'
+    for start in range(0,len(missing),200):
+        ids=missing[start:start+200]
+        q='SELECT '+names+' FROM definitions WHERE id IN %s ORDER BY id'
+        batch=rows(src,q,(ids,))
+        require({r[0] for r in batch}==set(ids),'source batch mismatch')
+        with dst.cursor() as c:
+            c.executemany(insert,batch)
+        require(rows(dst,q,(ids,))==batch,'definition verification failed')
+    print('Verified inserted definitions',len(missing),flush=True)
+
+
+def preflight(src, dst, tables, expected=None, apply=False):
     counts = {}
     for t in tables:
         require(schema(src,t)==schema(dst,t), 'schema mismatch in '+t)
@@ -89,11 +121,19 @@ def preflight(src, dst, tables):
     if BREAK in tables and not counts[BREAK]:
         print('No translation breakdowns available to copy.')
     needed=set()
+    lxx_ids=set()
     for t in ('lxxWords', BREAK):
         if t in tables and counts[t]:
-            needed.update(x[0] for x in rows(src,'SELECT DISTINCT definitionId FROM '+t+' WHERE definitionId IS NOT NULL'))
+            ids={x[0] for x in rows(src,'SELECT DISTINCT definitionId FROM '+t+' WHERE definitionId IS NOT NULL')}
+            if t=='lxxWords':
+                lxx_ids=ids
+            needed.update(ids)
+    if expected is not None:
+        require('lxxWords' in tables,'requires LXX mode')
+        reconcile(src,dst,lxx_ids,expected,apply)
+        needed-=lxx_ids
     missing=needed-{x[0] for x in rows(dst,'SELECT id FROM definitions')}
-    print('Missing staging definition IDs',len(missing),flush=True)
+    print('Remaining unresolved IDs',len(missing),flush=True)
     require(not missing,'resolve definition dependencies first')
     if 'lxxVerses' in tables:
         require(all(counts[t] for t in LXX),'incomplete LXX source')
@@ -133,7 +173,7 @@ def transfer(src,dst,table,expected):
     print('Verified',table,expected,flush=True)
 
 
-def run(src,dst,mode,expected_uuid):
+def run(src,dst,mode,expected_uuid,expected=None):
     rows(src,'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
     rows(dst,'START TRANSACTION READ ONLY' if mode=='check' else 'START TRANSACTION READ WRITE')
     try:
@@ -142,7 +182,7 @@ def run(src,dst,mode,expected_uuid):
         require(a[0]==b[0]=='BibleTags' and a[1]!=b[1] and b[2]==1,'wrong database, server or foreign key settings')
         require(b[1]==expected_uuid,'staging server identity mismatch')
         tables={'check':LXX+(BREAK,), 'lxx':LXX, 'breakdowns':(BREAK,)}[mode]
-        counts=preflight(src,dst,tables)
+        counts=preflight(src,dst,tables,expected,mode=='lxx')
         if mode=='check':
             print('Read-only check finished.')
             return
@@ -164,11 +204,12 @@ if __name__=='__main__':
     p.add_argument('--ca',type=Path,required=True)
     p.add_argument('--staging-uuid',required=True)
     p.add_argument('--apply',choices=['lxx','breakdowns'],default='check')
+    p.add_argument('--include-lxx-definitions',type=int,metavar='EXPECTED_MISSING')
     args=p.parse_args()
     try:
         with ExitStack() as stack:
             run(*(stack.enter_context(connect(s,args.ca)) for s in ['production','staging']),
-                args.apply,args.staging_uuid)
+                args.apply,args.staging_uuid,args.include_lxx_definitions)
     except Exception as e:
         code=e.args[0] if e.args and isinstance(e.args[0],int) else ''
         print('STOP',type(e).__name__,code,'Check counts before retrying. Do not share credentials.')
