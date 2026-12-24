@@ -1,7 +1,7 @@
-name: BibleTags staging rehearsal
+name: BibleTags staging API
 on:
   push:
-    branches: [master, ops/staging-recovery]
+    branches: [master, ops/staging-deploy]
     paths: ['.github/workflows/recovery-build.yml', 'ops/aws/**', 'src/**', 'crons/**', 'app.js', 'crons.js', 'package*.json']
   workflow_dispatch:
 concurrency:
@@ -11,6 +11,8 @@ permissions:
   contents: read
 jobs:
   build:
+    outputs:
+      digest: ${{ steps.archive.outputs.digest }}
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
@@ -25,7 +27,10 @@ jobs:
       - run: python3 -m unittest discover -s ops/aws
       - run: bash ops/aws/package.sh
       - name: Report verified archive
-        run: cat candidate/SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+        id: archive
+        run: |
+          cat candidate/SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+          echo "digest=$(cut -d' ' -f1 candidate/SHA256SUMS)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: BibleTags-staging
@@ -35,14 +40,15 @@ jobs:
           retention-days: 7
 
   inventory:
-    name: Verify staging federation and API resources
+    name: Publish and verify staging API
     needs: build
     if: github.repository == 'educational-resources-and-services/bibletags-data' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 13
     environment: staging
     permissions:
       id-token: write
+      contents: read
     steps:
       - uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708
         with:
@@ -50,7 +56,7 @@ jobs:
           allowed-account-ids: '572013440289'
           role-to-assume: arn:aws:iam::572013440289:role/StudyGitHub-bibletags-data-staging
           role-duration-seconds: 900
-          role-session-name: rehearsal-${{ github.run_id }}
+          role-session-name: release-${{ github.run_id }}
       - name: Check staging inventory without invoking or changing any resources
         shell: bash
         run: |
@@ -65,14 +71,31 @@ jobs:
             ready("HttpApiIntegrationApi";"AWS::ApiGatewayV2::Integration") and
             ([.[] | select(.kind=="AWS::Lambda::Version" and (.id|test("^RecoveryApiVersion[a-f0-9]{64}$")))] | length == 1)'
           echo 'Staging identity and stack inventory verified. No traffic switched.' >> "$GITHUB_STEP_SUMMARY"
-      - name: Check the installed staging baseline
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: BibleTags-staging
+          path: candidate
+      - name: Upload verified ZIP and request staging deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED: ${{ needs.build.outputs.digest }}
         shell: bash
         run: |
           set -euo pipefail
-          aws lambda invoke --function-name BibleTagsStagingReleaseController \
-            --cli-binary-format raw-in-base64-out --cli-read-timeout 150 \
-            --payload '{"mode":"check","digest":"8d9da6e9a2f5419e582a26a778057c81c2f6b4fea245fad315fcc6514acda429"}' \
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/master" --jq .sha)" = "$GITHUB_SHA"
+          file=candidate/bibletags.zip
+          digest=$(sha256sum "$file" | cut -d' ' -f1)
+          test "$digest" = "$EXPECTED"
+          if ! aws s3api put-object --bucket bibletags-data-staging-serverlessdeploymentbucket-1eahuhoweuobo \
+            --key "native/candidates/$digest.zip" --body "$file" --if-none-match '*' \
+            --expected-bucket-owner 572013440289 --checksum-sha256 "$(openssl dgst -sha256 -binary "$file" | base64)" \
+            > /dev/null 2>"$RUNNER_TEMP/upload-error"; then
+            grep -q '(PreconditionFailed)' "$RUNNER_TEMP/upload-error" || { echo 'Staging upload failed'; exit 1; }
+          fi
+          payload=$(jq -cn --arg digest "$digest" --arg commit "$GITHUB_SHA" '{mode:"deploy",$digest,$commit}')
+          AWS_MAX_ATTEMPTS=1 aws lambda invoke --function-name BibleTagsStagingReleaseController \
+            --cli-binary-format raw-in-base64-out --cli-read-timeout 460 --payload "$payload" \
             "$RUNNER_TEMP/result.json" > "$RUNNER_TEMP/metadata.json"
           jq -e '.StatusCode==200 and .FunctionError==null' "$RUNNER_TEMP/metadata.json"
-          jq -e '.result=="verified" and .version=="1" and .verses==31 and .schedule=="disabled"' "$RUNNER_TEMP/result.json"
-          echo 'Verified staging baseline v1, LXX Genesis 1 and disabled schedule.' >> "$GITHUB_STEP_SUMMARY"
+          jq '{result,version,phase}' "$RUNNER_TEMP/result.json"
+          jq -e '.result=="deployed" or .result=="unchanged"' "$RUNNER_TEMP/result.json"
