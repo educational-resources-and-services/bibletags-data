@@ -1,8 +1,12 @@
-name: Build staging recovery package
+name: BibleTags staging rehearsal
 on:
   push:
-    branches: [ops/staging-recovery]
-    paths: ['.github/workflows/recovery-build.yml', 'ops/aws/pack.py', 'ops/aws/package.sh']
+    branches: [master, ops/staging-recovery]
+    paths: ['.github/workflows/recovery-build.yml', 'ops/aws/**', 'src/**', 'crons/**', 'app.js', 'crons.js', 'package*.json']
+  workflow_dispatch:
+concurrency:
+  group: bibletags-rehearsal-${{ github.ref }}
+  cancel-in-progress: false
 permissions:
   contents: read
 jobs:
@@ -17,8 +21,11 @@ jobs:
         with:
           node-version: 24.22.3
           package-manager-cache: false
+      - run: 'python3 -m pip install --only-binary=:all: PyMySQL==1.1.2'
       - run: python3 -m unittest discover -s ops/aws
       - run: bash ops/aws/package.sh
+      - name: Report verified archive
+        run: cat candidate/SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: BibleTags-staging
@@ -26,3 +33,35 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+
+  inventory:
+    name: Verify staging federation and API resources
+    needs: build
+    if: github.repository == 'educational-resources-and-services/bibletags-data' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: staging
+    permissions:
+      id-token: write
+    steps:
+      - uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708
+        with:
+          aws-region: us-east-1
+          allowed-account-ids: '572013440289'
+          role-to-assume: arn:aws:iam::572013440289:role/StudyGitHub-bibletags-data-staging
+          role-duration-seconds: 900
+          role-session-name: rehearsal-${{ github.run_id }}
+      - name: Check staging inventory without invoking or changing any resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          aws cloudformation list-stack-resources --stack-name bibletags-data-staging \
+            --query 'StackResourceSummaries[].{id:LogicalResourceId,kind:ResourceType,status:ResourceStatus}' \
+            --output json | jq -e '
+            def ready($name;$type): any(.[]; .id == $name and .kind == $type and
+              (.status == "CREATE_COMPLETE" or .status == "UPDATE_COMPLETE"));
+            ready("RecoveryApiFunction";"AWS::Lambda::Function") and
+            ready("RecoveryApiAlias";"AWS::Lambda::Alias") and
+            ready("HttpApiIntegrationApi";"AWS::ApiGatewayV2::Integration") and
+            ([.[] | select(.kind=="AWS::Lambda::Version" and (.id|test("^RecoveryApiVersion[a-f0-9]{64}$")))] | length == 1)'
+          echo 'Staging identity and stack inventory verified. No traffic switched.' >> "$GITHUB_STEP_SUMMARY"
