@@ -65,3 +65,14 @@ jobs:
             ready("HttpApiIntegrationApi";"AWS::ApiGatewayV2::Integration") and
             ([.[] | select(.kind=="AWS::Lambda::Version" and (.id|test("^RecoveryApiVersion[a-f0-9]{64}$")))] | length == 1)'
           echo 'Staging identity and stack inventory verified. No traffic switched.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Check the installed staging baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          aws lambda invoke --function-name BibleTagsStagingReleaseController \
+            --cli-binary-format raw-in-base64-out --cli-read-timeout 150 \
+            --payload '{"mode":"check","digest":"8d9da6e9a2f5419e582a26a778057c81c2f6b4fea245fad315fcc6514acda429"}' \
+            "$RUNNER_TEMP/result.json" > "$RUNNER_TEMP/metadata.json"
+          jq -e '.StatusCode==200 and .FunctionError==null' "$RUNNER_TEMP/metadata.json"
+          jq -e '.result=="verified" and .version=="1" and .verses==31 and .schedule=="disabled"' "$RUNNER_TEMP/result.json"
+          echo 'Verified staging baseline v1, LXX Genesis 1 and disabled schedule.' >> "$GITHUB_STEP_SUMMARY"
