@@ -1,0 +1,131 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "BibleTags staging release controller - rehearsal only",
+  "Resources": {
+    "Audit": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "RetentionInDays": 14
+      }
+    },
+    "Runner": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "lambda.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "BibleTagsStagingRehearsal",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "Audit",
+                      "Arn"
+                    ]
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "cloudformation:DescribeStacks",
+                    "cloudformation:ListStackResources"
+                  ],
+                  "Resource": "arn:aws:cloudformation:us-east-1:572013440289:stack/bibletags-data-staging/*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "events:DescribeRule",
+                  "Resource": "arn:aws:events:us-east-1:572013440289:rule/bibletags-data-staging-CronsEventsRuleSchedule1-15IXWQ321LC2H"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "apigateway:GET",
+                  "Resource": "arn:aws:apigateway:us-east-1::/apis/z2pjb7a9jj/integrations/35n8x3b"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "lambda:GetAlias",
+                  "Resource": "arn:aws:lambda:us-east-1:572013440289:function:bibletags-data-staging-api-v2"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "lambda:InvokeFunction",
+                  "Resource": "arn:aws:lambda:us-east-1:572013440289:function:bibletags-data-staging-api-v2:1"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "s3:GetObject",
+                  "Resource": "arn:aws:s3:::bibletags-data-staging-serverlessdeploymentbucket-1eahuhoweuobo/native/staging/8d9da6e9a2f5419e582a26a778057c81c2f6b4fea245fad315fcc6514acda429.zip"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "Controller": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "FunctionName": "BibleTagsStagingReleaseController",
+        "Runtime": "python3.13",
+        "Handler": "index.handler",
+        "Timeout": 120,
+        "MemorySize": 256,
+        "LoggingConfig": {
+          "LogGroup": {
+            "Ref": "Audit"
+          }
+        },
+        "Role": {
+          "Fn::GetAtt": [
+            "Runner",
+            "Arn"
+          ]
+        },
+        "Code": {
+          "ZipFile": "\"\"\"Owner-installed first phase. No mutation permissions. Never return raw responses.\"\"\"\nimport json, base64, uuid, hashlib\nimport boto3\n\nREGION='us-east-1'\nACCOUNT='572013440289'\nSTACK='bibletags-data-staging'\nARN='arn:aws:lambda:'+REGION+':'+ACCOUNT+':function:'+STACK+'-api-v2'\nBUCKET=STACK+'-serverlessdeploymentbucket-1eahuhoweuobo'\nSHA='8d9da6e9a2f5419e582a26a778057c81c2f6b4fea245fad315fcc6514acda429'\nKEY='native/staging/'+SHA+'.zip'\nHOST='data.staging.bibletags.org'\nRULE=STACK+'-CronsEventsRuleSchedule1-15IXWQ321LC2H'\nBODY=json.dumps({'query':'query ReleaseCheck { chapter(bookId:1,chapter:1,versionId:\"lxx\"){id} }'})\n\ndef check(ok):\n    if not ok:\n        raise ValueError('verification stopped')\n\ndef probe(lam):\n    event = dict(version='2.0', routeKey='$default', rawPath='/graphql', rawQueryString='',\n                 headers={'host':HOST, 'content-type':'application/json', 'x-forwarded-proto':'https'},\n                 requestContext=dict(domainName=HOST, requestId=str(uuid.uuid4()), stage='$default',\n                                     http=dict(method='POST', path='/graphql', sourceIp='192.0.2.1')),\n                 body=BODY, isBase64Encoded=False)\n    response = lam.invoke(FunctionName=ARN, Qualifier='1', InvocationType='RequestResponse',\n                          Payload=json.dumps(event).encode())\n    check(not response.get('FunctionError') and response['ExecutedVersion']=='1')\n    reply=json.loads(response['Payload'].read())\n    check(reply['statusCode']==200)\n    raw=reply['body']\n    data=json.loads(base64.b64decode(raw) if reply.get('isBase64Encoded') else raw)\n    rows=data['data']['chapter']\n    check(not data.get('errors') and len(rows)==31 and\n          {r['id'] for r in rows}=={f'01001{i:03}-lxx' for i in range(1,32)})\n\ndef handler(event, context):\n    phase='input'\n    try:\n        check(event==dict(mode='check',digest=SHA))\n        phase='stack'\n        cf=boto3.client('cloudformation')\n        stack=cf.describe_stacks(StackName=STACK)['Stacks'][0]\n        check(stack['StackStatus']=='UPDATE_COMPLETE' and not stack.get('RoleARN'))\n        result=cf.list_stack_resources(StackName=STACK)\n        check(not result.get('NextToken'))\n        ids={r['LogicalResourceId']:r.get('PhysicalResourceId') for r in result['StackResourceSummaries']}\n        check(ids['RecoveryApiVersion'+SHA]==ARN+':1' and ids['ServerlessDeploymentBucket']==BUCKET)\n        phase='schedule'\n        check(ids['CronsEventsRuleSchedule1']==RULE and boto3.client('events').describe_rule(Name=RULE)['State']=='DISABLED')\n        phase='routing'\n        check(ids['HttpApi']=='z2pjb7a9jj' and ids['HttpApiIntegrationApi']=='35n8x3b')\n        route=boto3.client('apigatewayv2').get_integration(ApiId='z2pjb7a9jj',IntegrationId='35n8x3b')\n        check(route['IntegrationUri']==ARN+':reviewed')\n        lam=boto3.client('lambda')\n        target=dict(FunctionName=ARN,Name='reviewed')\n        alias=lam.get_alias(**target)\n        check(alias['FunctionVersion']=='1' and not alias.get('RoutingConfig',{}).get('AdditionalVersionWeights'))\n        phase='archive'\n        obj=boto3.client('s3').get_object(Bucket=BUCKET,Key=KEY,ExpectedBucketOwner=ACCOUNT)\n        check(0<obj['ContentLength']<50*1024*1024)\n        h=hashlib.sha256()\n        for chunk in obj['Body'].iter_chunks(1024*1024):\n            h.update(chunk)\n        check(h.hexdigest()==SHA)\n        phase='probe'\n        probe(lam)\n        phase='revision'\n        check(lam.get_alias(**target)['RevisionId']==alias['RevisionId'])\n        return {'result':'verified','version':'1','schedule':'disabled','verses':31}\n    except Exception as error:\n        print('Stopped',phase,type(error).__name__)\n        return {'result':'stopped','phase':phase}\n"
+        }
+      }
+    },
+    "InvokeGrant": {
+      "Type": "AWS::IAM::RolePolicy",
+      "Properties": {
+        "RoleName": "StudyGitHub-bibletags-data-staging",
+        "PolicyName": "BibleTagsStagingRehearsal",
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Action": "lambda:InvokeFunction",
+              "Resource": {
+                "Fn::GetAtt": [
+                  "Controller",
+                  "Arn"
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}
