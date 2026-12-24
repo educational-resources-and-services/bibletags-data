@@ -1,6 +1,7 @@
 """Staging only. Prepare a change set without execution. Never log templates, policies, credentials or URLs."""
 import base64
 import hashlib
+import io
 import json
 import sys
 
@@ -11,6 +12,26 @@ REGION = 'us-east-1'
 def check(value, message):
     if not value:
         raise SystemExit('STOP: ' + message)
+
+
+def original_handler(name, configured, archive):
+    direct = {'Api':'app.handler', 'Crons':'crons.handler'}[name]
+    if configured == direct:
+        return direct
+    wrapper = 's_' + name.lower()
+    check(configured == wrapper+'.handler', name+' unrecognized previous handler')
+    # Inspect only the expected file, without executing or printing old code.
+    with zipfile.ZipFile(io.BytesIO(archive)) as z:
+        file = wrapper+'.js'
+        check(z.namelist().count(file)==1 and z.getinfo(file).file_size < 1024*1024,
+              name+' invalid wrapper file')
+        source = z.read(file)
+        entry = direct.split('.')[0]+'.js'
+        check(entry in z.namelist() and
+              ("require('./"+entry+"')").encode() in source and
+              b'serverlessSDK.handler(userHandler.handler,' in source,
+              name+' wrapper target mismatch')
+    return direct
 
 
 def inspect(client, account):
@@ -40,6 +61,7 @@ def inspect(client, account):
     bucket = inventory['ServerlessDeploymentBucket']
     check(bucket.startswith(STACK+'-serverlessdeploymentbucket-'), 'unexpected archive bucket')
     hashes = {}
+    archives = {}
     functions = client('lambda')
     for name in ['Api','Crons']:
         key = name+'LambdaFunction'
@@ -66,9 +88,8 @@ def inspect(client, account):
         obj = code['S3Key']
         if obj not in hashes:
             stream = client('s3').get_object(Bucket=bucket, Key=obj, ExpectedBucketOwner=account)['Body']
-            digest = hashlib.sha256()
-            for chunk in stream.iter_chunks(1024*1024):
-                digest.update(chunk)
+            archives[obj] = stream.read()
+            digest = hashlib.sha256(archives[obj])
             hashes[obj] = base64.b64encode(digest.digest()).decode()
         version = template['Outputs'][key+'QualifiedArn']['Value']['Ref']
         v = resources[version]
@@ -76,6 +97,10 @@ def inspect(client, account):
               'archive matches version',v['Properties'].get('CodeSha256')==hashes[obj])
         check(v.get('DeletionPolicy')=='Retain' and v['Properties'].get('CodeSha256')==hashes[obj],
               'unverified existing version')
+        target_handler = original_handler(name,p['Handler'],archives[obj])
+        print(name,'verified handler',p['Handler'],'->',target_handler)
+        # Normalize only this in-memory migration input after proving equivalence.
+        p['Handler'] = target_handler
     check(not stack.get('RoleARN') and not template.get('Parameters') and not template.get('Transform'),
           'unexpected template or service role')
     return stack['StackId'], inventory, template
@@ -115,10 +140,12 @@ def prepare(original, account, version_id=None):
         fn = STACK+'-'+name.lower()+'-v2'
         old = r.pop(key)
         p = old['Properties']
-        check(old['Type']=='AWS::Lambda::Function' and p['Handler']==handler and
-              p['FunctionName']==fn[:-3] and p['Role']==f'arn:aws:iam::{account}:role/bibletags-data'
-              and set(p)==set('Code Environment FunctionName Handler MemorySize Role Runtime Timeout'.split()),
-              'unexpected function configuration')
+        check(old['Type']=='AWS::Lambda::Function',name+' resource type')
+        check(p['Handler']==handler,name+' handler')
+        check(p['FunctionName']==fn[:-3],name+' function name')
+        check(p['Role']==f'arn:aws:iam::{account}:role/bibletags-data',name+' role')
+        check(set(p)==set('Code Environment FunctionName Handler MemorySize Role Runtime Timeout'.split()),
+              name+' property set')
         env = p['Environment']['Variables']
         allowed = {'STAGE','RDS_USERNAME','RDS_PASSWORD','AUTH_JWT_SECRET'}
         check(env.get('STAGE')=='staging' and env.get('RDS_USERNAME') and env.get('RDS_PASSWORD')

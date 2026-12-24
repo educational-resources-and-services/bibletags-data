@@ -69,3 +69,29 @@ class Plan(unittest.TestCase):
                 verify(old,new,changes)
             with self.assertRaises(SystemExit):
                 verify(old,new,changes[:-1])
+
+class WrapperTests(unittest.TestCase):
+    @staticmethod
+    def archive(wrapper, target):
+        from io import BytesIO
+        from zipfile import ZipFile
+        out=BytesIO()
+        with ZipFile(out,'w') as z:
+            z.writestr(target+'.js','')
+            z.writestr(wrapper+'.js',f"const userHandler = require('./{target}.js');\n"
+                       "module.exports.handler = serverlessSDK.handler(userHandler.handler, handlerWrapperArgs);")
+        return out.getvalue()
+
+    def test_known_entries(self):
+        from plan import original_handler
+        for name,entry in [('Api','app'),('Crons','crons')]:
+            wrapper='s_'+name.lower()
+            direct=entry+'.handler'
+            self.assertEqual(original_handler(name,direct,b''),direct)
+            self.assertEqual(original_handler(name,wrapper+'.handler',self.archive(wrapper,entry)),direct)
+
+    def test_reject_unknown_and_crossed_handlers(self):
+        from plan import original_handler
+        for configured in ['s_crons.handler','other.handler','s_api.handler']:
+            with self.assertRaises(SystemExit):
+                original_handler('Api',configured,self.archive('s_api','crons'))
