@@ -20,6 +20,7 @@ for directory in ('src', 'crons', 'node_modules'):
         if p.is_file():
             files.append(p)
 with zipfile.ZipFile(archive, 'w') as z:
+    z.writestr(zipfile.ZipInfo('release-format.json'), b'{"format":1,"target":"bibletags-staging-api"}\n')
     for p in sorted(files):
         entry = zipfile.ZipInfo(p.as_posix())
         entry.external_attr = 0o100644 << 16
