@@ -140,33 +140,48 @@ def preflight(src, dst, tables, expected=None, apply=False):
     return counts
 
 
+def pages(db, select, key, size, label):
+    """Finish each read before writing to a different server. Stay in one snapshot."""
+    last=None
+    while True:
+        where='' if last is None else ' WHERE '+key+' > %s'
+        sql=select+where+' ORDER BY '+key+' LIMIT %s'
+        try:
+            page=rows(db,sql,(size,) if last is None else (last,size))
+        except pymysql.err.OperationalError as error:
+            if error.args[0]!=3024 or size<=16:
+                raise
+            size=max(16,size//2)
+            print(label,'read timed out, reducing page to',size,flush=True)
+            continue
+        if not page:
+            return
+        last=page[-1][0]
+        yield page
+        if len(page)<size:
+            return
+
+
 def transfer(src,dst,table,expected):
     fields=FIELDS[table].split()
-    select='SELECT '+','.join('`'+x+'`' for x in fields)+' FROM '+table+' ORDER BY `'+fields[0]+'`'
+    select='SELECT '+','.join('`'+x+'`' for x in fields)+' FROM '+table
+    key='`'+fields[0]+'`'
+    size={'lxxWords':2000,'lxxUnitRanges':1000,'lxxVerses':256}.get(table,128)
     insert='INSERT INTO '+table+' ('+','.join('`'+x+'`' for x in fields)+') VALUES ('+','.join(['%s']*len(fields))+')'
     def stream(db,write):
         h=hashlib.sha256()
         count=0
-        with db.cursor(pymysql.cursors.SSCursor) as c, dst.cursor() as out:
-            c.execute(select)
-            # Bound memory for MEDIUMTEXT, and avoid a round trip per small insert.
-            pending=[]
-            size=0
-            for row in c:
-                encoded=json.dumps(row,default=str,ensure_ascii=False).encode()
-                h.update(encoded+b'\n')
-                count+=1
+        label=table+(' production' if write else ' staging')
+        with dst.cursor() as out:
+            for page in pages(db,select,key,size,label):
+                for row in page:
+                    encoded=json.dumps(row,default=str,ensure_ascii=False).encode()
+                    h.update(encoded+b'\n')
+                    count+=1
+                    if count%25000==0:
+                        print(table,count,'copying' if write else 'verifying',flush=True)
                 if write:
-                    pending.append(row)
-                    size+=len(encoded)
-                    if size>=512*1024 or len(pending)>=2000:
-                        out.executemany(insert,pending)
-                        pending=[]
-                        size=0
-                if count%25000==0:
-                    print(table,count,'copying' if write else 'verifying',flush=True)
-            if pending:
-                out.executemany(insert,pending)
+                    out.executemany(insert,page)
         return count,h.digest()
     source=stream(src,True)
     require(source[0]==expected and source==stream(dst,False),'row count or content mismatch in '+table)
@@ -181,6 +196,8 @@ def run(src,dst,mode,expected_uuid,expected=None):
         a,b=[rows(db,q)[0] for db in (src,dst)]
         require(a[0]==b[0]=='BibleTags' and a[1]!=b[1] and b[2]==1,'wrong database, server or foreign key settings')
         require(b[1]==expected_uuid,'staging server identity mismatch')
+        if expected is not None:
+            print('Staging definitions before import',rows(dst,'SELECT COUNT(*) FROM definitions')[0][0],flush=True)
         tables={'check':LXX+(BREAK,), 'lxx':LXX, 'breakdowns':(BREAK,)}[mode]
         counts=preflight(src,dst,tables,expected,mode=='lxx')
         if mode=='check':
