@@ -96,7 +96,7 @@ def preflight(src, dst, tables):
     print('Missing staging definition IDs',len(missing),flush=True)
     require(not missing,'resolve definition dependencies first')
     if 'lxxVerses' in tables:
-        require(all(counts[t] for t in LXX[:3]),'incomplete LXX source')
+        require(all(counts[t] for t in LXX),'incomplete LXX source')
     return counts
 
 
@@ -109,17 +109,24 @@ def transfer(src,dst,table,expected):
         count=0
         with db.cursor(pymysql.cursors.SSCursor) as c, dst.cursor() as out:
             c.execute(select)
-            while True:
-                batch=c.fetchmany(250 if table=='lxxWords' else 16)
-                if not batch:
-                    break
+            # Bound memory for MEDIUMTEXT, and avoid a round trip per small insert.
+            pending=[]
+            size=0
+            for row in c:
+                encoded=json.dumps(row,default=str,ensure_ascii=False).encode()
+                h.update(encoded+b'\n')
+                count+=1
                 if write:
-                    out.executemany(insert,batch)
-                for row in batch:
-                    h.update(json.dumps(row,default=str,ensure_ascii=False).encode()+b'\n')
-                count+=len(batch)
-                if write and count%50000==0:
-                    print(table,count,'rows staged',flush=True)
+                    pending.append(row)
+                    size+=len(encoded)
+                    if size>=512*1024 or len(pending)>=2000:
+                        out.executemany(insert,pending)
+                        pending=[]
+                        size=0
+                if count%25000==0:
+                    print(table,count,'copying' if write else 'verifying',flush=True)
+            if pending:
+                out.executemany(insert,pending)
         return count,h.digest()
     source=stream(src,True)
     require(source[0]==expected and source==stream(dst,False),'row count or content mismatch in '+table)
